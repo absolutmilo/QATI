@@ -1,0 +1,772 @@
+-- =====================================================
+-- SCRIPT COMPLETO: SISTEMA AGENTIC CON META-APRENDIZAJE
+-- Base de datos para IA local (Gemma2-9B) con:
+-- - Knowledge Base inteligente
+-- - Optimización automática de prompts
+-- - 4 modos de operación (dev, support, infra, general)
+-- - Meta-aprendizaje sin reentrenar el modelo
+-- - Feedback de usuarios y mejora iterativa
+-- =====================================================
+
+-- PASO 1: EXTENSIONES
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- =====================================================
+-- PARTE 1: TABLAS BASE DEL SISTEMA AGENTIC
+-- =====================================================
+
+-- 1.1 Knowledge Base Principal
+CREATE TABLE agent_knowledge (
+    id SERIAL PRIMARY KEY,
+    content_hash TEXT UNIQUE,
+    content TEXT,
+    summary TEXT,
+    embedding VECTOR(768),
+    metadata JSONB DEFAULT '{}',
+    confidence FLOAT DEFAULT 0.5 CHECK (confidence BETWEEN 0 AND 1),
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_agent_knowledge_hash ON agent_knowledge(content_hash);
+CREATE INDEX idx_agent_knowledge_embedding ON agent_knowledge USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX idx_agent_knowledge_confidence ON agent_knowledge(confidence DESC);
+
+-- 1.2 Memoria de Conversaciones
+CREATE TABLE conversation_memory (
+    id SERIAL PRIMARY KEY,
+    session_id UUID DEFAULT gen_random_uuid(),
+    user_id UUID,
+    role TEXT CHECK (role IN ('user', 'agent', 'tool', 'system')),
+    message TEXT,
+    embedding VECTOR(768),
+    metadata JSONB DEFAULT '{}',
+    similarity_threshold FLOAT DEFAULT 0.75,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_conv_memory_session ON conversation_memory(session_id, created_at DESC);
+CREATE INDEX idx_conv_memory_user ON conversation_memory(user_id);
+CREATE INDEX idx_conv_memory_embedding ON conversation_memory USING hnsw (embedding vector_cosine_ops);
+
+-- 1.3 Logs de Razonamiento
+CREATE TABLE reasoning_logs (
+    id SERIAL PRIMARY KEY,
+    session_id UUID,
+    user_query TEXT,
+    agent_thoughts TEXT,
+    used_internal_kb BOOLEAN DEFAULT FALSE,
+    api_used TEXT,  -- 'chatgpt', 'gemini', 'deepseek', 'none'
+    tokens_saved INTEGER DEFAULT 0,
+    tokens_used INTEGER DEFAULT 0,
+    outcome JSONB,
+    confidence FLOAT DEFAULT 0.0,
+    latency_ms INTEGER,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_reasoning_logs_session ON reasoning_logs(session_id, created_at DESC);
+CREATE INDEX idx_reasoning_logs_api ON reasoning_logs(api_used);
+
+-- 1.4 Herramientas Disponibles
+CREATE TABLE agent_tools (
+    id SERIAL PRIMARY KEY,
+    tool_name TEXT UNIQUE NOT NULL,
+    description TEXT,
+    params_schema JSONB,
+    cost_per_token FLOAT DEFAULT 0.0,
+    usage_count INTEGER DEFAULT 0,
+    last_used TIMESTAMP,
+    enabled BOOLEAN DEFAULT TRUE
+);
+
+-- 1.5 Evaluaciones
+CREATE TABLE agent_evaluations (
+    id SERIAL PRIMARY KEY,
+    log_id INTEGER REFERENCES reasoning_logs(id) ON DELETE CASCADE,
+    task_success BOOLEAN,
+    hallucination_score FLOAT CHECK (hallucination_score BETWEEN 0 AND 1),
+    tool_accuracy FLOAT CHECK (tool_accuracy BETWEEN 0 AND 1),
+    feedback_text TEXT,
+    improvement_prompt TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- 1.6 Métricas de Performance
+CREATE TABLE performance_metrics (
+    id SERIAL PRIMARY KEY,
+    period TEXT UNIQUE,
+    total_queries INTEGER DEFAULT 0,
+    api_calls INTEGER DEFAULT 0,
+    tokens_saved BIGINT DEFAULT 0,
+    avg_confidence FLOAT DEFAULT 0.0,
+    avg_latency_ms INTEGER DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- =====================================================
+-- PARTE 2: SISTEMA DE OPTIMIZACIÓN DE PROMPTS
+-- =====================================================
+
+-- 2.1 Modos de Operación
+CREATE TABLE operation_modes (
+    id SERIAL PRIMARY KEY,
+    mode_name TEXT UNIQUE NOT NULL CHECK (mode_name IN ('development', 'support', 'infrastructure', 'general')),
+    display_name TEXT NOT NULL,
+    description TEXT,
+    system_prompt TEXT NOT NULL,
+    optimization_rules JSONB DEFAULT '{}',
+    temperature FLOAT DEFAULT 0.7 CHECK (temperature BETWEEN 0 AND 2),
+    max_tokens INTEGER DEFAULT 2000,
+    enabled BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+-- 2.2 Templates de Optimización
+CREATE TABLE prompt_templates (
+    id SERIAL PRIMARY KEY,
+    mode_id INTEGER REFERENCES operation_modes(id) ON DELETE CASCADE,
+    template_name TEXT NOT NULL,
+    intent_pattern TEXT,
+    template_structure TEXT NOT NULL,
+    variables JSONB DEFAULT '[]',
+    priority INTEGER DEFAULT 0,
+    usage_count INTEGER DEFAULT 0,
+    avg_success_rate FLOAT DEFAULT 0.0,
+    enabled BOOLEAN DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_prompt_templates_mode ON prompt_templates(mode_id);
+CREATE INDEX idx_prompt_templates_priority ON prompt_templates(priority DESC);
+
+-- 2.3 Mejoras de Prompts Aplicadas
+CREATE TABLE prompt_improvements (
+    id SERIAL PRIMARY KEY,
+    session_id UUID NOT NULL,
+    original_prompt TEXT NOT NULL,
+    improved_prompt TEXT NOT NULL,
+    mode_used TEXT REFERENCES operation_modes(mode_name),
+    template_id INTEGER REFERENCES prompt_templates(id),
+    improvements_applied JSONB DEFAULT '[]',
+    tokens_original INTEGER,
+    tokens_improved INTEGER,
+    confidence_before FLOAT,
+    confidence_after FLOAT,
+    success BOOLEAN,
+    feedback_score INTEGER CHECK (feedback_score BETWEEN 1 AND 5),
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_prompt_improvements_session ON prompt_improvements(session_id);
+CREATE INDEX idx_prompt_improvements_mode ON prompt_improvements(mode_used);
+
+-- 2.4 Repositorio de Contexto
+CREATE TABLE context_repository (
+    id SERIAL PRIMARY KEY,
+    mode_name TEXT REFERENCES operation_modes(mode_name),
+    context_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags TEXT[] DEFAULT '{}',
+    embedding VECTOR(768),
+    relevance_score FLOAT DEFAULT 0.5,
+    usage_count INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_context_mode ON context_repository(mode_name);
+CREATE INDEX idx_context_embedding ON context_repository USING hnsw (embedding vector_cosine_ops);
+
+-- =====================================================
+-- PARTE 3: CONSTRUCCIÓN DE KNOWLEDGE BASE
+-- =====================================================
+
+-- 3.1 Fuentes de Conocimiento
+CREATE TABLE kb_sources (
+    id SERIAL PRIMARY KEY,
+    source_type TEXT NOT NULL CHECK (source_type IN (
+        'conversation', 'document', 'api_response', 'manual', 'web_scrape', 'code_repository'
+    )),
+    source_identifier TEXT,
+    mode_target TEXT REFERENCES operation_modes(mode_name),
+    processing_status TEXT DEFAULT 'pending' CHECK (processing_status IN (
+        'pending', 'processing', 'completed', 'failed', 'archived'
+    )),
+    metadata JSONB DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT NOW(),
+    processed_at TIMESTAMP
+);
+CREATE INDEX idx_kb_sources_status ON kb_sources(processing_status);
+CREATE INDEX idx_kb_sources_mode ON kb_sources(mode_target);
+
+-- 3.2 Chunks Crudos (antes de procesar)
+CREATE TABLE kb_raw_chunks (
+    id SERIAL PRIMARY KEY,
+    source_id INTEGER REFERENCES kb_sources(id) ON DELETE CASCADE,
+    chunk_text TEXT NOT NULL,
+    chunk_order INTEGER,
+    chunk_metadata JSONB DEFAULT '{}',
+    quality_score FLOAT DEFAULT 0.5,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_kb_raw_chunks_source ON kb_raw_chunks(source_id);
+
+-- =====================================================
+-- PARTE 4: SISTEMA DE META-APRENDIZAJE
+-- =====================================================
+
+-- 4.1 Feedback de Usuario
+CREATE TABLE user_feedback (
+    id SERIAL PRIMARY KEY,
+    session_id UUID NOT NULL,
+    improvement_id INTEGER REFERENCES prompt_improvements(id),
+    original_query TEXT NOT NULL,
+    final_prompt_used TEXT NOT NULL,
+    gemma_response TEXT,
+    feedback_type TEXT CHECK (feedback_type IN (
+        'thumbs_up', 'thumbs_down', 'edited', 'regenerated', 'accepted'
+    )),
+    edited_response TEXT,
+    feedback_text TEXT,
+    response_time_ms INTEGER,
+    mode_used TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_feedback_session ON user_feedback(session_id);
+CREATE INDEX idx_feedback_type ON user_feedback(feedback_type);
+CREATE INDEX idx_feedback_mode ON user_feedback(mode_used);
+CREATE INDEX idx_feedback_created ON user_feedback(created_at DESC);
+
+-- 4.2 Versiones de System Prompts
+CREATE TABLE system_prompt_versions (
+    id SERIAL PRIMARY KEY,
+    mode_name TEXT REFERENCES operation_modes(mode_name),
+    version INTEGER NOT NULL,
+    prompt_text TEXT NOT NULL,
+    improvements_summary TEXT,
+    derived_from_analysis JSONB,
+    queries_tested INTEGER DEFAULT 0,
+    success_rate FLOAT DEFAULT 0.0,
+    avg_feedback_score FLOAT DEFAULT 0.0,
+    is_active BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    activated_at TIMESTAMP,
+    deactivated_at TIMESTAMP,
+    UNIQUE(mode_name, version)
+);
+CREATE INDEX idx_prompt_versions_active ON system_prompt_versions(mode_name, is_active);
+
+-- 4.3 Patrones Descubiertos
+CREATE TABLE discovered_patterns (
+    id SERIAL PRIMARY KEY,
+    pattern_type TEXT CHECK (pattern_type IN (
+        'best_practice', 'anti_pattern', 'user_preference', 'efficiency_trick', 'edge_case'
+    )),
+    mode_name TEXT REFERENCES operation_modes(mode_name),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    example_queries TEXT[],
+    example_responses TEXT[],
+    confidence FLOAT DEFAULT 0.5,
+    occurrences INTEGER DEFAULT 1,
+    success_rate FLOAT DEFAULT 0.0,
+    incorporated_in_version INTEGER REFERENCES system_prompt_versions(id),
+    discovered_at TIMESTAMP DEFAULT NOW(),
+    last_seen TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX idx_patterns_mode ON discovered_patterns(mode_name);
+CREATE INDEX idx_patterns_type ON discovered_patterns(pattern_type);
+CREATE INDEX idx_patterns_confidence ON discovered_patterns(confidence DESC);
+
+-- =====================================================
+-- PARTE 5: FUNCIONES AUXILIARES
+-- =====================================================
+
+-- 5.1 Actualizar timestamp
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_agent_knowledge_updated_at
+    BEFORE UPDATE ON agent_knowledge
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER trg_operation_modes_updated_at
+    BEFORE UPDATE ON operation_modes
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+-- 5.2 Calcular hash de contenido
+CREATE OR REPLACE FUNCTION calculate_content_hash(content TEXT)
+RETURNS TEXT AS $$
+BEGIN
+    RETURN MD5(LOWER(TRIM(REGEXP_REPLACE(content, '\s+', ' ', 'g'))));
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- 5.3 Estimar tokens
+CREATE OR REPLACE FUNCTION estimate_tokens(text_input TEXT)
+RETURNS INTEGER AS $$
+BEGIN
+    RETURN CEIL(LENGTH(text_input)::FLOAT / 3.5);
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- 5.4 Comprimir prompt inteligentemente
+CREATE OR REPLACE FUNCTION compress_prompt_intelligently(
+    p_text TEXT,
+    p_max_tokens INTEGER DEFAULT 500
+)
+RETURNS TEXT AS $$
+DECLARE
+    v_current_tokens INTEGER;
+    v_compressed TEXT;
+BEGIN
+    v_current_tokens := estimate_tokens(p_text);
+    
+    IF v_current_tokens <= p_max_tokens THEN
+        RETURN p_text;
+    END IF;
+    
+    v_compressed := p_text;
+    v_compressed := REGEXP_REPLACE(v_compressed, '\s+', ' ', 'g');
+    v_compressed := REGEXP_REPLACE(v_compressed, '\n{3,}', E'\n\n', 'g');
+    
+    IF estimate_tokens(v_compressed) > p_max_tokens THEN
+        DECLARE
+            v_target_chars INTEGER := (p_max_tokens * 3.5)::INTEGER;
+            v_keep_start INTEGER := (v_target_chars * 0.6)::INTEGER;
+            v_keep_end INTEGER := (v_target_chars * 0.4)::INTEGER;
+        BEGIN
+            v_compressed := 
+                SUBSTRING(v_compressed, 1, v_keep_start) || 
+                E'\n[...contenido resumido...]\n' ||
+                SUBSTRING(v_compressed, LENGTH(v_compressed) - v_keep_end);
+        END;
+    END IF;
+    
+    RETURN v_compressed;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 5.5 Detectar modo automáticamente
+CREATE OR REPLACE FUNCTION detect_operation_mode(user_query TEXT)
+RETURNS TEXT AS $$
+DECLARE
+    detected_mode TEXT := 'general';
+    query_lower TEXT := LOWER(user_query);
+BEGIN
+    IF query_lower ~* '(código|code|función|function|api|endpoint|clase|class|bug|debug|develop)' THEN
+        detected_mode := 'development';
+    ELSIF query_lower ~* '(error|problema|falla|no funciona|troubleshoot|fix|solución|workaround)' THEN
+        detected_mode := 'support';
+    ELSIF query_lower ~* '(red|network|servidor|server|infraestructura|topology|firewall|latencia|throughput)' THEN
+        detected_mode := 'infrastructure';
+    END IF;
+    
+    RETURN detected_mode;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 5.6 Retrieval inteligente
+CREATE OR REPLACE FUNCTION smart_retrieve(
+    query_embedding VECTOR,
+    threshold FLOAT DEFAULT 0.75,
+    max_results INTEGER DEFAULT 5
+)
+RETURNS TABLE (
+    id INTEGER,
+    content TEXT,
+    confidence FLOAT,
+    similarity FLOAT
+) AS $$
+BEGIN
+    RETURN QUERY
+    SELECT 
+        ak.id,
+        ak.content,
+        ak.confidence,
+        (1 - (ak.embedding <=> query_embedding)) as similarity
+    FROM agent_knowledge ak
+    WHERE (1 - (ak.embedding <=> query_embedding)) > threshold
+    ORDER BY ak.embedding <=> query_embedding
+    LIMIT max_results;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 5.7 Chunking inteligente
+CREATE OR REPLACE FUNCTION chunk_text_intelligently(
+    p_text TEXT,
+    p_chunk_size INTEGER DEFAULT 500,
+    p_overlap INTEGER DEFAULT 50
+)
+RETURNS TABLE (
+    chunk_text TEXT,
+    chunk_order INTEGER
+) AS $$
+DECLARE
+    v_text_length INTEGER := LENGTH(p_text);
+    v_start INTEGER := 1;
+    v_end INTEGER;
+    v_chunk TEXT;
+    v_order INTEGER := 1;
+BEGIN
+    WHILE v_start <= v_text_length LOOP
+        v_end := LEAST(v_start + p_chunk_size, v_text_length);
+        
+        IF v_end < v_text_length THEN
+            DECLARE
+                v_last_period INTEGER := POSITION('.' IN REVERSE(SUBSTRING(p_text, v_start, v_end - v_start + 1)));
+            BEGIN
+                IF v_last_period > 0 THEN
+                    v_end := v_end - v_last_period + 1;
+                END IF;
+            END;
+        END IF;
+        
+        v_chunk := SUBSTRING(p_text, v_start, v_end - v_start + 1);
+        RETURN QUERY SELECT v_chunk, v_order;
+        
+        v_order := v_order + 1;
+        v_start := v_end - p_overlap + 1;
+    END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 5.8 Evaluar calidad de chunk
+CREATE OR REPLACE FUNCTION evaluate_chunk_quality(
+    p_chunk_text TEXT,
+    p_mode TEXT
+)
+RETURNS FLOAT AS $$
+DECLARE
+    v_score FLOAT := 0.5;
+    v_length INTEGER := LENGTH(p_chunk_text);
+BEGIN
+    IF v_length < 50 THEN
+        v_score := v_score - 0.3;
+    ELSIF v_length > 2000 THEN
+        v_score := v_score - 0.2;
+    END IF;
+    
+    IF p_mode = 'development' AND p_chunk_text ~* '(```|def |function |class |import )' THEN
+        v_score := v_score + 0.2;
+    END IF;
+    
+    IF p_mode = 'support' AND p_chunk_text ~* '(error:|solution:|troubleshoot|workaround)' THEN
+        v_score := v_score + 0.2;
+    END IF;
+    
+    IF p_mode = 'infrastructure' AND p_chunk_text ~* '(latency|throughput|topology|network)' THEN
+        v_score := v_score + 0.2;
+    END IF;
+    
+    RETURN GREATEST(0, LEAST(1, v_score));
+END;
+$$ LANGUAGE plpgsql;
+
+-- =====================================================
+-- PARTE 6: PROCEDIMIENTOS PRINCIPALES
+-- =====================================================
+
+-- 6.1 Mejorar prompt con optimización de tokens
+CREATE OR REPLACE FUNCTION improve_prompt(
+    p_original_prompt TEXT,
+    p_mode TEXT DEFAULT NULL,
+    p_context JSONB DEFAULT '{}'::jsonb,
+    p_use_kb BOOLEAN DEFAULT TRUE,
+    p_max_tokens INTEGER DEFAULT 1500,
+    p_query_embedding VECTOR DEFAULT NULL
+)
+RETURNS TABLE (
+    improved_prompt TEXT,
+    mode_used TEXT,
+    template_used INTEGER,
+    improvements JSONB,
+    tokens_original INTEGER,
+    tokens_improved INTEGER,
+    tokens_saved INTEGER,
+    used_kb BOOLEAN,
+    kb_chunks_used INTEGER
+) AS $$
+DECLARE
+    v_mode TEXT;
+    v_improved TEXT;
+    v_system_prompt TEXT;
+    v_kb_context TEXT := '';
+    v_improvements JSONB := '[]'::jsonb;
+    v_tokens_original INTEGER;
+    v_tokens_improved INTEGER;
+    v_kb_count INTEGER := 0;
+    v_kb_chunk RECORD;
+BEGIN
+    v_tokens_original := estimate_tokens(p_original_prompt);
+    v_mode := COALESCE(p_mode, detect_operation_mode(p_original_prompt));
+    
+    SELECT system_prompt INTO v_system_prompt
+    FROM operation_modes WHERE mode_name = v_mode;
+    
+    IF p_use_kb AND p_query_embedding IS NOT NULL THEN
+        FOR v_kb_chunk IN
+            SELECT content FROM smart_retrieve(p_query_embedding, 0.75, 3)
+        LOOP
+            v_kb_context := v_kb_context || E'\n[KB]: ' || v_kb_chunk.content;
+            v_kb_count := v_kb_count + 1;
+        END LOOP;
+    END IF;
+    
+    v_improved := v_system_prompt || 
+                  CASE WHEN v_kb_context != '' THEN E'\n\nCONTEXTO:\n' || v_kb_context ELSE '' END ||
+                  E'\n\nCONSULTA:\n' || p_original_prompt;
+    
+    v_tokens_improved := estimate_tokens(v_improved);
+    
+    IF v_tokens_improved > p_max_tokens THEN
+        v_improved := compress_prompt_intelligently(v_improved, p_max_tokens);
+        v_tokens_improved := estimate_tokens(v_improved);
+        v_improvements := v_improvements || jsonb_build_object('force_compressed', TRUE);
+    END IF;
+    
+    RETURN QUERY SELECT 
+        v_improved,
+        v_mode,
+        NULL::INTEGER,
+        v_improvements,
+        v_tokens_original,
+        v_tokens_improved,
+        GREATEST(0, v_tokens_original - v_tokens_improved),
+        (v_kb_count > 0),
+        v_kb_count;
+END;
+$$ LANGUAGE plpgsql;
+
+-- 6.2 Agregar fuente a KB
+CREATE OR REPLACE PROCEDURE add_to_kb(
+    p_source_type TEXT,
+    p_source_identifier TEXT,
+    p_content TEXT,
+    p_mode TEXT DEFAULT 'general',
+    p_metadata JSONB DEFAULT '{}'::jsonb
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_source_id INTEGER;
+    v_chunk RECORD;
+    v_quality FLOAT;
+BEGIN
+    INSERT INTO kb_sources (
+        source_type, source_identifier, mode_target, metadata, processing_status
+    ) VALUES (
+        p_source_type, p_source_identifier, p_mode, p_metadata, 'processing'
+    ) RETURNING id INTO v_source_id;
+    
+    FOR v_chunk IN SELECT * FROM chunk_text_intelligently(p_content, 600, 50)
+    LOOP
+        v_quality := evaluate_chunk_quality(v_chunk.chunk_text, p_mode);
+        
+        IF v_quality >= 0.3 THEN
+            INSERT INTO kb_raw_chunks (
+                source_id, chunk_text, chunk_order, quality_score
+            ) VALUES (
+                v_source_id, v_chunk.chunk_text, v_chunk.chunk_order, v_quality
+            );
+        END IF;
+    END LOOP;
+    
+    UPDATE kb_sources 
+    SET processing_status = 'completed', processed_at = NOW()
+    WHERE id = v_source_id;
+END;
+$$;
+
+-- 6.3 Aprender de conversación exitosa
+CREATE OR REPLACE PROCEDURE learn_from_conversation(
+    p_session_id UUID,
+    p_min_confidence FLOAT DEFAULT 0.8
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_conversation TEXT := '';
+    v_mode TEXT;
+    v_avg_confidence FLOAT;
+BEGIN
+    SELECT AVG(rl.confidence) INTO v_avg_confidence
+    FROM reasoning_logs rl
+    WHERE rl.session_id = p_session_id;
+    
+    IF v_avg_confidence >= p_min_confidence THEN
+        SELECT string_agg(
+            '[' || role || ']: ' || message, E'\n' ORDER BY created_at
+        ) INTO v_conversation
+        FROM conversation_memory
+        WHERE session_id = p_session_id AND role IN ('user', 'agent');
+        
+        v_mode := detect_operation_mode(v_conversation);
+        
+        CALL add_to_kb(
+            'conversation',
+            p_session_id::TEXT,
+            v_conversation,
+            v_mode,
+            jsonb_build_object('confidence', v_avg_confidence)
+        );
+    END IF;
+END;
+$$;
+
+-- 6.4 Registrar feedback de usuario
+CREATE OR REPLACE PROCEDURE log_user_feedback(
+    p_session_id UUID,
+    p_improvement_id INTEGER,
+    p_original_query TEXT,
+    p_final_prompt TEXT,
+    p_gemma_response TEXT,
+    p_feedback_type TEXT,
+    p_edited_response TEXT DEFAULT NULL,
+    p_feedback_text TEXT DEFAULT NULL,
+    p_response_time_ms INTEGER DEFAULT NULL,
+    p_mode_used TEXT DEFAULT NULL
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO user_feedback (
+        session_id, improvement_id, original_query, final_prompt_used,
+        gemma_response, feedback_type, edited_response, feedback_text,
+        response_time_ms, mode_used
+    ) VALUES (
+        p_session_id, p_improvement_id, p_original_query, p_final_prompt,
+        p_gemma_response, p_feedback_type, p_edited_response, p_feedback_text,
+        p_response_time_ms, p_mode_used
+    );
+END;
+$$;
+
+-- 6.5 Descubrir y guardar patrones
+CREATE OR REPLACE PROCEDURE discover_patterns(
+    p_mode TEXT DEFAULT NULL,
+    p_days_back INTEGER DEFAULT 7
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_mode TEXT;
+BEGIN
+    FOR v_mode IN 
+        SELECT COALESCE(p_mode, mode_name) as mode_name FROM operation_modes
+        WHERE p_mode IS NULL OR mode_name = p_mode
+    LOOP
+        -- Insertar best practices
+        INSERT INTO discovered_patterns (pattern_type, mode_name, title, description, confidence, occurrences)
+        SELECT 
+            'best_practice',
+            v_mode,
+            'Successful pattern',
+            'Pattern: ' || LEFT(original_query, 100),
+            AVG(CASE WHEN feedback_type IN ('thumbs_up', 'accepted') THEN 1.0 ELSE 0.0 END),
+            COUNT(*)
+        FROM user_feedback
+        WHERE mode_used = v_mode
+          AND created_at > NOW() - INTERVAL '1 day' * p_days_back
+        GROUP BY LEFT(original_query, 100)
+        HAVING COUNT(*) >= 3
+           AND AVG(CASE WHEN feedback_type IN ('thumbs_up', 'accepted') THEN 1.0 ELSE 0.0 END) > 0.8
+        ON CONFLICT DO NOTHING;
+    END LOOP;
+END;
+$$;
+
+-- 6.6 Generar nuevo system prompt
+CREATE OR REPLACE FUNCTION generate_improved_system_prompt(p_mode TEXT)
+RETURNS TEXT AS $$
+DECLARE
+    v_current_prompt TEXT;
+    v_improvements TEXT := '';
+BEGIN
+    SELECT system_prompt INTO v_current_prompt
+    FROM operation_modes WHERE mode_name = p_mode;
+    
+    SELECT string_agg(E'\n- ' || description, '' ORDER BY confidence DESC)
+    INTO v_improvements
+    FROM discovered_patterns
+    WHERE mode_name = p_mode AND confidence > 0.7
+    LIMIT 5;
+    
+    IF v_improvements IS NOT NULL THEN
+        RETURN v_current_prompt || E'\n\n## MEJORAS DESCUBIERTAS:' || v_improvements;
+    ELSE
+        RETURN v_current_prompt;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
+-- =====================================================
+-- PARTE 7: VISTAS DE ANÁLISIS
+-- =====================================================
+
+CREATE VIEW kb_health_stats AS
+SELECT 
+    (SELECT COUNT(*) FROM agent_knowledge) as total_entries,
+    (SELECT COUNT(*) FROM agent_knowledge WHERE confidence >= 0.7) as high_quality,
+    (SELECT AVG(confidence) FROM agent_knowledge) as avg_confidence,
+    (SELECT COUNT(*) FROM kb_sources WHERE processing_status = 'pending') as pending_sources;
+
+CREATE VIEW feedback_summary AS
+SELECT 
+    mode_used,
+    DATE_TRUNC('day', created_at) as date,
+    COUNT(*) as total_queries,
+    COUNT(CASE WHEN feedback_type = 'thumbs_up' THEN 1 END) as thumbs_up,
+    COUNT(CASE WHEN feedback_type = 'thumbs_down' THEN 1 END) as thumbs_down,
+    ROUND(
+        COUNT(CASE WHEN feedback_type IN ('thumbs_up', 'accepted') THEN 1 END)::NUMERIC / 
+        COUNT(*)::NUMERIC * 100, 2
+    ) as satisfaction_pct
+FROM user_feedback
+GROUP BY mode_used, DATE_TRUNC('day', created_at);
+
+CREATE VIEW prompt_optimization_stats AS
+SELECT 
+    mode_used,
+    COUNT(*) as total_improvements,
+    SUM(tokens_original - tokens_improved) as total_tokens_saved,
+    AVG(tokens_original - tokens_improved) as avg_tokens_saved
+FROM prompt_improvements
+WHERE created_at > NOW() - INTERVAL '30 days'
+GROUP BY mode_used;
+
+-- =====================================================
+-- PARTE 8: DATOS INICIALES
+-- =====================================================
+
+INSERT INTO operation_modes (mode_name, display_name, description, system_prompt, optimization_rules, temperature) VALUES
+('development', 'Desarrollo', 'Generación y debugging de código', 
+ 'Eres un experto desarrollador. Proporcionas código limpio y bien documentado siguiendo best practices.',
+ '{"enhance_code": true, "add_tests": true}'::jsonb, 0.3),
+
+('support', 'Soporte', 'Troubleshooting y soluciones', 
+ 'Eres especialista en soporte técnico. Diagnosticas problemas y das soluciones paso a paso.',
+ '{"diagnostic_steps": true, "quick_fixes": true}'::jsonb, 0.5),
+
+('infrastructure', 'Infraestructura', 'Redes y arquitectura', 
+ 'Eres arquitecto de infraestructura. Analizas redes, optimizas recursos y evalúas seguridad.',
+ '{"topology_analysis": true, "security_focus": true}'::jsonb, 0.4),
+
+('general', 'General', 'Asistencia general', 
+ 'Eres un asistente útil y versátil que responde de manera clara.',
+ '{"conversational": true}'::jsonb, 0.7);
+
+INSERT INTO agent_tools (tool_name, description, cost_per_token) VALUES
+('chatgpt', 'OpenAI GPT-4 para conocimiento actualizado', 0.005),
+('gemini', 'Google Gemini 1.5 Pro', 0.0025),
+('deepseek', 'DeepSeek para código', 0.001);
+
+-- =====================================================
+-- FIN DEL SCRIPT
+-- =====================================================
+
+-- Para verificar que todo se creó correctamente:
+SELECT 'Tables created: ' || COUNT(*) as status FROM information_schema.tables WHERE table_schema = 'public';
+SELECT 'Functions created: ' || COUNT(*) as status FROM pg_proc WHERE pronamespace = 'public'::regnamespace;

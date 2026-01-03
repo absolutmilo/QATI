@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QATI - Plataforma Cognitiva</title>
+    <link rel="stylesheet" href="/ui/styles.css">
+</head>
+
+<body>
+    <div class="app-container">
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <h1 class="logo">QATI</h1>
+                <p class="tagline">Plataforma Cognitiva</p>
+            </div>
+
+            <div class="agent-info">
+                <div class="agent-badge">
+                    <div class="agent-avatar">Q</div>
+                    <div class="agent-details">
+                        <h3>QATI Agent</h3>
+                        <span class="status online">● Online</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sessions-section">
+                <div class="section-header">
+                    <h4>Sesiones</h4>
+                    <button class="btn-icon" id="newSessionBtn" title="Nueva sesión">+</button>
+                </div>
+                <div class="sessions-list" id="sessionsList">
+                    <!-- Sessions will be populated here -->
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="stats">
+                    <div class="stat-item">
+                        <span class="stat-label">Modo</span>
+                        <select id="modeSelect" class="mode-select">
+                            <option value="auto">⚡ Auto (Optimized)</option>
+                            <option value="development">🛠️ Development</option>
+                            <option value="support">🚑 Support</option>
+                            <option value="infrastructure">🌐 Infrastructure</option>
+                            <option value="general">💬 General</option>
+                        </select>
+                        <span class="stat-value" id="currentMode" style="display:none">General</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Tokens ahorrados</span>
+                        <span class="stat-value" id="tokensSaved">0</span>
+                    </div>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Main Chat Area -->
+        <main class="chat-container">
+            <div class="chat-header">
+                <h2>Chat con QATI</h2>
+                <div class="header-actions">
+                    <button class="btn-secondary" id="healthCheckBtn">
+                        <span class="icon">🏥</span> Health Check
+                    </button>
+                    <button class="btn-secondary" id="clearChatBtn">
+                        <span class="icon">🗑️</span> Limpiar
+                    </button>
+                </div>
+            </div>
+
+            <div class="messages-container" id="messagesContainer">
+                <div class="welcome-message">
+                    <div class="welcome-icon">🤖</div>
+                    <h2>Bienvenido a QATI</h2>
+                    <p>Sistema de inteligencia artificial agentic con meta-aprendizaje</p>
+                    <div class="capabilities">
+                        <div class="capability">
+                            <span class="cap-icon">🧠</span>
+                            <span>Detección automática de modo</span>
+                        </div>
+                        <div class="capability">
+                            <span class="cap-icon">⚡</span>
+                            <span>Optimización de prompts</span>
+                        </div>
+                        <div class="capability">
+                            <span class="cap-icon">💾</span>
+                            <span>Memoria persistente</span>
+                        </div>
+                        <div class="capability">
+                            <span class="cap-icon">📊</span>
+                            <span>Meta-aprendizaje continuo</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="input-container">
+                <div class="input-wrapper">
+                    <textarea id="messageInput" placeholder="Escribe tu mensaje aquí..." rows="1"></textarea>
+                    <button class="btn-send" id="sendBtn">
+                        <span class="icon">➤</span>
+                    </button>
+                </div>
+                <div class="input-footer">
+                    <span class="hint">Presiona Enter para enviar, Shift+Enter para nueva línea</span>
+                </div>
+            </div>
+        </main>
+
+        <!-- Right Panel (Tool Calls & Info) -->
+        <aside class="right-panel" id="rightPanel">
+            <div class="panel-header">
+                <h3>Actividad del Agente</h3>
+                <button class="btn-icon" id="togglePanelBtn">×</button>
+            </div>
+
+            <div class="panel-content" id="panelContent">
+                <div class="empty-state">
+                    <p>Las llamadas a herramientas aparecerán aquí</p>
+                </div>
+            </div>
+        </aside>
+    </div>
+
+    <script src="/ui/app.js"></script>
+</body>
+
+</html>

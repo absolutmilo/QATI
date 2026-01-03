@@ -1,0 +1,37 @@
+version: '3.8'
+
+services:
+  qati_db:
+    image: pgvector/pgvector:pg16
+    container_name: qati_db
+    environment:
+      POSTGRES_USER: qati_user
+      POSTGRES_PASSWORD: qati_password
+      POSTGRES_DB: qati_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - qati_pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U qati_user -d qati_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  qati_api:
+    build: .
+    container_name: qati_api
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://qati_user:qati_password@qati_db:5432/qati_db
+    depends_on:
+      qati_db:
+        condition: service_healthy
+
+volumes:
+  qati_pgdata:
