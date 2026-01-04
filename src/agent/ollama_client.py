@@ -55,24 +55,39 @@ class OllamaClient:
         # Custom implementation using httpx to bypass library issues
         import httpx
         
-        max_retries = 3
+        max_retries = 5
+        base_delay = 2.0
+        
         for attempt in range(max_retries):
             try:
                 # Direct HTTP call to bypass any library/environment interference
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                async with httpx.AsyncClient(timeout=60.0) as client:
                     response = await client.post(
                         "http://127.0.0.1:11434/api/embeddings",
                         json={
                             "model": model,
-                            "prompt": text
+                            "prompt": text,
+                            "options": {
+                                "num_ctx": 8192 # Ensure sufficient context
+                            }
                         }
                     )
                     
+                    if response.status_code == 500 and "EOF" in response.text:
+                        # Specific handling for the "model swapping crash" scenario
+                        logger.warning(f"Ollama EOF error detected (attempt {attempt+1}). Model likely swapping/crashing. Waiting longer...")
+                        import asyncio
+                        await asyncio.sleep(base_delay * (attempt + 1) * 2) # Wait 4s, 8s, 12s...
+                        continue
+                        
                     if response.status_code != 200:
                         raise Exception(f"Ollama API error: {response.status_code} - {response.text}")
                         
                     data = response.json()
                     embedding = data.get("embedding", [])
+                    if not embedding:
+                         raise Exception("Ollama returned empty embedding")
+                         
                     logger.debug(f"Embedding generated: {len(embedding)} dimensions")
                     return embedding
                     
@@ -81,8 +96,17 @@ class OllamaClient:
                 if attempt == max_retries - 1:
                     logger.error(f"All embedding attempts failed.", exc_info=True)
                     raise
+                
+                if attempt == max_retries - 1:
+                    logger.error(f"All embedding attempts failed.", exc_info=True)
+                    raise Exception("Failed to generate embedding after multiple retries")
+                
                 import asyncio
-                await asyncio.sleep(1)
+                # Exponential backoff
+                await asyncio.sleep(base_delay * (2 ** attempt))
+
+        # If we exit the loop via continue (EOF), we must raise
+        raise Exception("Failed to generate embedding (Persistent EOF)")
 
     
     async def close(self):

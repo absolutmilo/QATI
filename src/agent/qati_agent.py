@@ -143,9 +143,20 @@ class QATIAgent:
                 }
             )
             
-            response_embedding = await self.embeddings.generate_embedding(response)
-            response_embedding_str = "[" + ",".join(map(str, response_embedding)) + "]"
+            # Give Ollama a moment to breathe/unload the generation model
+            import asyncio
+            await asyncio.sleep(2.0)
             
+            response_embedding_str = None
+            try:
+                response_embedding = await self.embeddings.generate_embedding(response)
+                response_embedding_str = "[" + ",".join(map(str, response_embedding)) + "]"
+            except Exception as e:
+                logger.error(f"Failed to generate response embedding: {e}. Saving conversation without embedding.")
+                # Fallback: Use NULL or empty vector if DB allows, or a zero vector if strictly required.
+                # Assuming schema allows NULL or we can skip. Let's try passing None which becomes NULL in SQL.
+                response_embedding_str = None 
+
             await db.execute(
                 text("""
                     INSERT INTO conversation_memory (
